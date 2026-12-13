@@ -74,8 +74,8 @@ simulation:
 interference:
   # Switchable source: "proxy" or "matrix"
   source: "proxy"
-  # Path to pairwise interference matrix JSON (used when source == "matrix")
-  matrix_path: "data/sample_interference.json"
+  # Path to pairwise interference matrix JSON (Phase 3 measured matrix; sample_interference.json kept for tests)
+  matrix_path: "data/measured_interference.json"
   # Proxy model parameters: penalty grows as combined resource usage nears node capacity
   proxy:
     threshold_ratio: 0.30

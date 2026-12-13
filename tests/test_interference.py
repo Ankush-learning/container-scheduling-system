@@ -27,6 +27,7 @@ def test_proxy_interference_grows_with_combined_usage():
 def test_matrix_mode_loads_and_matches_profiles():
     cfg = copy.deepcopy(load_config())
     cfg["interference"]["source"] = "matrix"
+    cfg["interference"]["matrix_path"] = "data/sample_interference.json"
     estimator = InterferenceEstimator(cfg)
     nodes = build_nodes(cfg, num_containers=10)
 
@@ -39,6 +40,22 @@ def test_matrix_mode_loads_and_matches_profiles():
     assert penalties[("c0", "c1")] == 2.5
     assert penalties[("c0", "c2")] == 0.2
     assert penalties[("c1", "c2")] == 0.2
+
+
+def test_measured_interference_json_loads_in_matrix_mode():
+    cfg = copy.deepcopy(load_config())
+    cfg["interference"]["source"] = "matrix"
+    cfg["interference"]["matrix_path"] = "data/measured_interference.json"
+    estimator = InterferenceEstimator(cfg)
+    nodes = build_nodes(cfg, num_containers=10)
+
+    containers = {
+        "c0": {"cpu": 0.8, "mem": 320.0, "profile": "mem-heavy"},
+        "c1": {"cpu": 0.8, "mem": 320.0, "profile": "mem-heavy"},
+        "c2": {"cpu": 0.25, "mem": 256.0, "profile": "light"},
+    }
+    penalties = estimator.estimate(containers, nodes)
+    assert penalties[("c0", "c1")] > penalties[("c0", "c2")] > 0.0
 
 
 def test_total_placement_interference_counts_only_colocated_pairs():

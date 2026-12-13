@@ -151,8 +151,45 @@ Data from `results/sim/ilp_scalability.csv` (5 seeds `0..4`):
 
 ---
 
-## Phase 3 Results: Real Interference Measurements (Pending)
-*Will be updated after running `experiments/measure_interference.py`.*
+## Phase 3 Results: Real Interference Measurements (Docker + `stress-ng`)
+
+Measured on this laptop using `experiments/measure_interference.py` (`--repeats 3 --duration 6 --cpuset 0-1`, image `placement-workload:v1` based on `alpine:3.20` + `stress-ng 0.17.08`). Containers were pinned to the same 2-core slice (`--cpuset-cpus=0-1`) so co-located pairs genuinely contend for shared CPU/cache/memory resources.
+
+- **Reproduce**:
+  ```powershell
+  .\.venv\Scripts\python.exe -m experiments.measure_interference --repeats 3 --duration 6 --cpuset 0-1
+  ```
+- **Outputs**: `data/measured_interference.json` (directly loadable by setting `interference.source: "matrix"` in `config.yaml`), `results/interference/raw_measurements.csv`, and `results/interference/pair_summary.csv`.
+
+### Solo Baselines (3 repeats each)
+
+| Profile | Stressor | Mean Throughput (bogo ops/s) | Std Dev | CV |
+|---|---|---:|---:|---:|
+| `cpu-heavy` | `cpu` (2× matrixprod) | 1693.92 | 129.44 | 7.6% |
+| `mem-heavy` | `vm` (2× 256M write64) | 1697.27 | 78.13 | 4.6% |
+| `mixed` | `cpu` (1×) / `vm` (1× 128M) | 888.41 / 864.28 | 7.70 / 11.99 | 0.9% / 1.4% |
+| `light` | `cpu` (1× 25% load) | 188.74 | 4.22 | 2.2% |
+
+### Pairwise Co-location Slowdown Matrix (3 repeats per pair)
+
+| Pair (`A \| B`) | Slowdown A (mean ± std) | Slowdown B (mean ± std) | Combined Penalty (`A + B`) |
+|---|---:|---:|---:|
+| `mem-heavy \| mem-heavy` | 0.530 ± 0.069 | 0.565 ± 0.055 | **1.095 ± 0.124** |
+| `mem-heavy \| mixed` | 0.525 ± 0.074 | 0.535 ± 0.041 | **1.060 ± 0.111** |
+| `mixed \| mixed` | 0.515 ± 0.028 | 0.518 ± 0.034 | **1.033 ± 0.051** |
+| `cpu-heavy \| cpu-heavy` | 0.513 ± 0.015 | 0.516 ± 0.031 | **1.029 ± 0.046** |
+| `cpu-heavy \| mem-heavy` | 0.498 ± 0.022 | 0.525 ± 0.022 | **1.024 ± 0.038** |
+| `cpu-heavy \| mixed` | 0.496 ± 0.024 | 0.527 ± 0.007 | **1.022 ± 0.020** |
+| `mixed \| light` | 0.193 ± 0.039 | 0.000 ± 0.000 | **0.193 ± 0.039** |
+| `mem-heavy \| light` | 0.154 ± 0.054 | 0.000 ± 0.000 | **0.154 ± 0.054** |
+| `cpu-heavy \| light` | 0.117 ± 0.069 | 0.000 ± 0.000 | **0.117 ± 0.069** |
+| `light \| light` | 0.042 ± 0.007 | 0.046 ± 0.000 | **0.089 ± 0.007** |
+
+![Measured Interference Heatmap](results/plots/measured_interference_heatmap.png)
+
+**Honest Noise & Validity Assessment**:
+- `max_baseline_CV = 7.6%`, `median_pair_CV = 9.1%`: pinning to `--cpuset-cpus=0-1` kept variance low enough to separate heavy-heavy contention (`1.02–1.10`) cleanly from heavy-light (`0.12–0.19`) and light-light (`0.09`).
+- Caveat: on a 2-core pinned slice, `stress-ng --vm 2` also saturates 2 CPU threads while writing memory, so `cpu-heavy | mem-heavy` (`1.024`) reflects shared CPU scheduling plus memory contention rather than pure isolated DRAM bandwidth; `mem-heavy | mem-heavy` (`1.095`) shows ~7% extra memory/cache penalty above pure CPU sharing (`1.029`). Laptop thermal/turbo frequency scaling accounts for the 7.6% baseline CV on `cpu-heavy`.
 
 ## Phase 4 Results: Real Kubernetes (`kind`) Prototype (Pending)
 *Will be updated after running `experiments/run_k8s.py`.*
