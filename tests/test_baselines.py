@@ -126,6 +126,14 @@ def test_greedy_fallback_respects_headroom_interference_and_locks():
     assert locked.placement == current
     assert locked.locks_relaxed is False
 
+    # Zero-change stability: re-running greedy fallback with current placement moves nothing
+    nodes5 = {f"node-{i}": {"cpu": 4.0, "mem": 4096.0} for i in range(5)}
+    conts12 = {f"c{i}": {"cpu": 0.6, "mem": 512.0} for i in range(12)}
+    p0 = greedy_fallback_place(conts12, nodes5, interference={}, w3_migration=5.0).placement
+    p1 = greedy_fallback_place(conts12, nodes5, interference={}, current=p0, w3_migration=5.0).placement
+    assert p1 == p0
+    assert compute_migration_stats(p0, p1, conts12) == (0, 0.0)
+
 
 def test_ilp_placer_switches_to_greedy_fallback_above_threshold():
     cfg = copy.deepcopy(load_config())

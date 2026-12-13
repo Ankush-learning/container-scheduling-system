@@ -188,7 +188,145 @@ def greedy_fallback_place(
     ref_cpu = min(float(cap["cpu"]) for cap in nodes.values())
     ref_mem = min(float(cap["mem"]) for cap in nodes.values())
 
-    def _try_greedy(use_locks: Set[str]) -> Optional[Dict[str, str]]:
+    def _try_greedy_incremental(use_locks: Set[str]) -> Optional[Dict[str, str]]:
+        """Migration-aware incremental repair + greedy local-search improvement."""
+        assert current is not None
+        load = {m: {"cpu": 0.0, "mem": 0.0} for m in nodes}
+        node_members: Dict[str, list[str]] = {m: [] for m in nodes}
+        placement: Dict[str, str] = {}
+        unplaced: list[str] = []
+
+        # 1. Start from the current placement for all existing containers
+        for c in containers:
+            old_m = current.get(c)
+            if old_m in nodes:
+                load[old_m]["cpu"] += float(containers[c]["cpu"])
+                load[old_m]["mem"] += float(containers[c]["mem"])
+                node_members[old_m].append(c)
+                placement[c] = old_m
+            else:
+                unplaced.append(c)
+
+        # 2. Repair any node exceeding headroom by evicting cheapest-to-move containers
+        for m in nodes:
+            while (
+                load[m]["cpu"] > limits[m]["cpu"] + 1e-9
+                or load[m]["mem"] > limits[m]["mem"] + 1e-9
+            ):
+                candidates = [c for c in node_members[m] if c not in use_locks]
+                if not candidates:
+                    return None
+                # Evict container with smallest memory (lowest migration cost) first
+                evict = min(candidates, key=lambda c: (float(containers[c]["mem"]), c))
+                node_members[m].remove(evict)
+                load[m]["cpu"] -= float(containers[evict]["cpu"])
+                load[m]["mem"] -= float(containers[evict]["mem"])
+                del placement[evict]
+                unplaced.append(evict)
+
+        # 3. Place any unplaced/evicted containers greedily minimizing incremental objective
+        unplaced.sort(
+            key=lambda c: (
+                -(float(containers[c]["cpu"]) / ref_cpu + float(containers[c]["mem"]) / ref_mem),
+                c,
+            )
+        )
+        for c in unplaced:
+            c_cpu = float(containers[c]["cpu"])
+            c_mem = float(containers[c]["mem"])
+            mig_cost = container_migration_cost(containers[c], mem_unit_mib=mem_unit_mib)
+            old_node = current.get(c)
+
+            best_node: Optional[str] = None
+            best_delta: Optional[float] = None
+            for m in nodes:
+                if (
+                    load[m]["cpu"] + c_cpu > limits[m]["cpu"] + 1e-9
+                    or load[m]["mem"] + c_mem > limits[m]["mem"] + 1e-9
+                ):
+                    continue
+                opens_node = 1.0 if not node_members[m] else 0.0
+                added_interf = (
+                    sum(_pair_penalty(inter, c, u) for u in node_members[m])
+                    if w2_interference > 0.0
+                    else 0.0
+                )
+                moved = mig_cost if (old_node is not None and old_node != m) else 0.0
+                delta = (
+                    float(w1_nodes) * opens_node
+                    + float(w2_interference) * added_interf
+                    + float(w3_migration) * moved
+                )
+                if best_delta is None or delta < best_delta - 1e-12:
+                    best_delta = delta
+                    best_node = m
+
+            if best_node is None:
+                return None
+
+            load[best_node]["cpu"] += c_cpu
+            load[best_node]["mem"] += c_mem
+            node_members[best_node].append(c)
+            placement[c] = best_node
+
+        # 4. One local-search pass: move an unlocked container ONLY if it strictly lowers
+        #    the true full objective (nodes + interference + migration cost).
+        for c in sorted(containers.keys()):
+            if c in use_locks:
+                continue
+            cur_m = placement[c]
+            orig_m = current.get(c)
+            c_cpu = float(containers[c]["cpu"])
+            c_mem = float(containers[c]["mem"])
+            mig_cost = container_migration_cost(containers[c], mem_unit_mib=mem_unit_mib)
+
+            cur_interf = (
+                sum(_pair_penalty(inter, c, u) for u in node_members[cur_m] if u != c)
+                if w2_interference > 0.0
+                else 0.0
+            )
+            cur_moved = mig_cost if (orig_m is not None and orig_m != cur_m) else 0.0
+            empties_cur = 1.0 if len(node_members[cur_m]) == 1 else 0.0
+
+            best_target: Optional[str] = None
+            best_gain = 1e-9  # require strict improvement
+            for m in nodes:
+                if m == cur_m:
+                    continue
+                if (
+                    load[m]["cpu"] + c_cpu > limits[m]["cpu"] + 1e-9
+                    or load[m]["mem"] + c_mem > limits[m]["mem"] + 1e-9
+                ):
+                    continue
+                opens_new = 1.0 if not node_members[m] else 0.0
+                new_interf = (
+                    sum(_pair_penalty(inter, c, u) for u in node_members[m])
+                    if w2_interference > 0.0
+                    else 0.0
+                )
+                new_moved = mig_cost if (orig_m is not None and orig_m != m) else 0.0
+
+                delta_obj = (
+                    float(w1_nodes) * (opens_new - empties_cur)
+                    + float(w2_interference) * (new_interf - cur_interf)
+                    + float(w3_migration) * (new_moved - cur_moved)
+                )
+                if -delta_obj > best_gain:
+                    best_gain = -delta_obj
+                    best_target = m
+
+            if best_target is not None:
+                node_members[cur_m].remove(c)
+                load[cur_m]["cpu"] -= c_cpu
+                load[cur_m]["mem"] -= c_mem
+                node_members[best_target].append(c)
+                load[best_target]["cpu"] += c_cpu
+                load[best_target]["mem"] += c_mem
+                placement[c] = best_target
+
+        return placement
+
+    def _try_greedy_scratch(use_locks: Set[str]) -> Optional[Dict[str, str]]:
         load = {m: {"cpu": 0.0, "mem": 0.0} for m in nodes}
         node_members: Dict[str, list[str]] = {m: [] for m in nodes}
         placement: Dict[str, str] = {}
@@ -266,6 +404,13 @@ def greedy_fallback_place(
             placement[c] = best_node
 
         return placement
+
+    def _try_greedy(use_locks: Set[str]) -> Optional[Dict[str, str]]:
+        if current is not None and w3_migration > 0.0:
+            res = _try_greedy_incremental(use_locks)
+            if res is not None:
+                return res
+        return _try_greedy_scratch(use_locks)
 
     locks_relaxed = False
     placement = _try_greedy(locks)

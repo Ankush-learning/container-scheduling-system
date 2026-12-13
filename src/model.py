@@ -227,7 +227,10 @@ def _solve_ilp_once(
             status = f"Feasible ({raw_status})"
         obj_val = float(pulp.value(prob.objective))
     else:
-        status = raw_status if raw_status != "Optimal" else "Infeasible"
+        if solve_time >= float(time_limit_seconds) * 0.98 and raw_status != "Infeasible":
+            status = "TimeLimitNoSolution"
+        else:
+            status = raw_status if raw_status != "Optimal" else "Infeasible"
         obj_val = None
 
     logger.info(
