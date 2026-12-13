@@ -1,0 +1,6 @@
+# Pinned Python dependencies for Phase 1 (Simulation Core)
+# PuLP 2.9.0 is pinned because PuLP 4.x changed its API.
+pulp==2.9.0
+PyYAML==6.0.4
+numpy==2.5.5
+pytest==9.2.0
