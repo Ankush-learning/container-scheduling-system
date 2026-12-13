@@ -7,13 +7,14 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $KindConfig = Join-Path $PSScriptRoot "kind-config.yaml"
+$KindNodeImage = "mirror.gcr.io/kindest/node:v1.32.2"
 $ImageName = "placement-workload:v1"
 $Namespace = "placement-workloads"
 
 Write-Host "==> 1. Ensuring workload Docker image ($ImageName) is built..."
 docker build -t $ImageName (Join-Path $RepoRoot "docker")
 
-Write-Host "==> 2. Creating kind cluster (1 control-plane + 3 workers)..."
+Write-Host "==> 2. Creating kind cluster (1 control-plane + 3 workers, image=$KindNodeImage)..."
 $prevPref = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 $existing = (kind get clusters 2>$null)
@@ -21,7 +22,7 @@ $ErrorActionPreference = $prevPref
 if ($existing -contains "kind") {
     Write-Host "    Cluster 'kind' already exists; reusing it."
 } else {
-    kind create cluster --config $KindConfig --wait 120s
+    kind create cluster --config $KindConfig --image $KindNodeImage --wait 120s
     if ($LASTEXITCODE -ne 0) { throw "kind create cluster failed" }
 }
 

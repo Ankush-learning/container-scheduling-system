@@ -3,17 +3,18 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+KIND_NODE_IMAGE="mirror.gcr.io/kindest/node:v1.32.2"
 IMAGE_NAME="placement-workload:v1"
 NAMESPACE="placement-workloads"
 
 echo "==> 1. Building workload Docker image ($IMAGE_NAME)..."
 docker build -t "$IMAGE_NAME" "$REPO_ROOT/docker"
 
-echo "==> 2. Creating kind cluster (1 control-plane + 3 workers)..."
+echo "==> 2. Creating kind cluster (1 control-plane + 3 workers, image=$KIND_NODE_IMAGE)..."
 if kind get clusters | grep -qx "kind"; then
   echo "    Cluster 'kind' already exists; reusing it."
 else
-  kind create cluster --config "$REPO_ROOT/k8s/kind-config.yaml" --wait 120s
+  kind create cluster --config "$REPO_ROOT/k8s/kind-config.yaml" --image "$KIND_NODE_IMAGE" --wait 120s
 fi
 
 echo "==> 3. Loading $IMAGE_NAME into kind cluster..."
