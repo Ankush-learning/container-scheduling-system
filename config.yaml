@@ -53,6 +53,13 @@ ilp:
   migration_mem_unit_mib: 1024.0
   # CBC solver wall-clock time limit per solve
   time_limit_seconds: 10
+  # Greedy fallback settings for large clusters where exact ILP becomes too slow
+  greedy_fallback:
+    enabled: true
+    # Automatically use interference- and migration-aware greedy fallback above this container count
+    max_ilp_containers: 25
+    # Also fall back to greedy if an ILP solve returns no feasible placement within time_limit_seconds
+    fallback_on_timeout: true
 
 simulation:
   num_steps: 100

@@ -1,10 +1,18 @@
 """Unit tests for First Fit, Best Fit, and ILP ablation baselines."""
 
+import copy
+
 import pytest
 
-from src.baselines import ALL_METHODS, best_fit_place, first_fit_place, make_placer
+from src.baselines import (
+    ALL_METHODS,
+    best_fit_place,
+    first_fit_place,
+    greedy_fallback_place,
+    make_placer,
+)
 from src.config import build_nodes, load_config
-from src.interference import InterferenceEstimator
+from src.interference import InterferenceEstimator, total_placement_interference
 from src.model import compute_migration_stats
 
 
@@ -92,3 +100,45 @@ def test_first_fit_and_best_fit_zero_migration_when_nothing_changes():
         p2 = placer.place(containers, nodes, current=p1).placement
         assert p1 == p2
         assert compute_migration_stats(p1, p2, containers) == (0, 0.0)
+
+
+def test_greedy_fallback_respects_headroom_interference_and_locks():
+    nodes = {"node-0": {"cpu": 4.0, "mem": 4096.0}, "node-1": {"cpu": 4.0, "mem": 4096.0}}
+    containers = {
+        "c0": {"cpu": 1.0, "mem": 512.0},
+        "c1": {"cpu": 1.0, "mem": 512.0},
+    }
+    # Strong interference outweighs opening a 2nd node -> greedy must separate them
+    inter = {("c0", "c1"): 10.0}
+    res = greedy_fallback_place(
+        containers, nodes, interference=inter, w1_nodes=10.0, w2_interference=2.0, w3_migration=0.0
+    )
+    assert res.status == "GreedyFallback"
+    _assert_valid_placement(res.placement, containers, nodes, headroom=0.80)
+    assert res.placement["c0"] != res.placement["c1"]
+    assert total_placement_interference(res.placement, inter) == 0.0
+
+    # With both locked on node-0, greedy keeps them locked if headroom permits
+    current = {"c0": "node-0", "c1": "node-0"}
+    locked = greedy_fallback_place(
+        containers, nodes, interference=inter, current=current, locked_containers={"c0", "c1"}
+    )
+    assert locked.placement == current
+    assert locked.locks_relaxed is False
+
+
+def test_ilp_placer_switches_to_greedy_fallback_above_threshold():
+    cfg = copy.deepcopy(load_config())
+    cfg["ilp"]["greedy_fallback"]["enabled"] = True
+    cfg["ilp"]["greedy_fallback"]["max_ilp_containers"] = 4
+
+    nodes = build_nodes(cfg, num_nodes=3, node_cpu=4.0, node_mem_mib=4096.0)
+    containers = {f"c{i}": {"cpu": 0.5, "mem": 512.0, "profile": "mixed"} for i in range(6)}
+    inter = InterferenceEstimator(cfg).estimate(containers, nodes)
+
+    placer = make_placer("ilp_full", cfg)
+    res = placer.place(containers, nodes, interference=inter)
+    assert res.status == "GreedyFallback"
+    _assert_valid_placement(res.placement, containers, nodes, headroom=cfg["cluster"]["headroom_ratio"])
+    assert res.solve_time_sec < 0.2
+

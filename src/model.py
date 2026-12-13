@@ -215,7 +215,16 @@ def _solve_ilp_once(
 
     placement = _extract_valid_placement(x, containers, nodes, headroom_ratio=headroom_ratio)
     if placement is not None:
-        status = "Optimal" if raw_status == "Optimal" else f"Feasible ({raw_status})"
+        hit_time_limit = (
+            getattr(prob, "sol_status", None) == pulp.LpSolutionIntegerFeasible
+            or solve_time >= float(time_limit_seconds) * 0.98
+        )
+        if hit_time_limit:
+            status = "TimeLimitFeasible"
+        elif raw_status == "Optimal":
+            status = "Optimal"
+        else:
+            status = f"Feasible ({raw_status})"
         obj_val = float(pulp.value(prob.objective))
     else:
         status = raw_status if raw_status != "Optimal" else "Infeasible"
