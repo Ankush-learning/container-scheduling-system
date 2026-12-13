@@ -101,9 +101,9 @@ def _grouped_bar_panel(
 
 def _plot_scalability_panel(ax: plt.Axes, scal_rows: Sequence[Mapping[str, str]]) -> None:
     scales = sorted({int(r["scale"]) for r in scal_rows})
-    for solve_type, color, marker, label in (
-        ("init", "#d62728", "o", "Cold start (init, no current)"),
-        ("reopt", "#1f77b4", "s", "Warm re-opt (with migration cost)"),
+    for solve_type, color, marker, label, y_offset in (
+        ("init", "#d62728", "o", "Cold start (init, no current)", 8),
+        ("reopt", "#1f77b4", "s", "Warm re-opt (with migration cost)", -14),
     ):
         means, stds, tl_pcts = [], [], []
         for sc in scales:
@@ -115,10 +115,12 @@ def _plot_scalability_panel(ax: plt.Axes, scal_rows: Sequence[Mapping[str, str]]
             stds.append(float(np.std(times, ddof=1)) if len(times) > 1 else 0.0)
             tl_pcts.append(100.0 * float(np.mean([float(r["hit_time_limit"]) for r in subset])) if subset else 0.0)
 
+        # Clamp lower error bar at 0 since solve time cannot be negative
+        lower_err = [min(m, s) for m, s in zip(means, stds)]
         ax.errorbar(
             scales,
             means,
-            yerr=stds,
+            yerr=[lower_err, stds],
             marker=marker,
             linewidth=2,
             capsize=4,
@@ -131,7 +133,7 @@ def _plot_scalability_panel(ax: plt.Axes, scal_rows: Sequence[Mapping[str, str]]
                     f"{pct:.0f}% TL",
                     (sc, y),
                     textcoords="offset points",
-                    xytext=(0, 7),
+                    xytext=(0, y_offset),
                     ha="center",
                     fontsize=8,
                     color=color,
