@@ -1,24 +1,31 @@
 """Lightweight dynamic CPU/memory load generator for Kubernetes workload pods (Phase 4).
 
-Reads environment variables:
-  - CPU_CORES: target CPU busy fraction (e.g., 0.50 = 50% of 1 core, 1.2 = 1.2 cores)
-  - MEM_MIB: target resident memory footprint to allocate and touch (MiB)
-  - WORKLOAD_NAME: label for logging
+Supports live load changes WITHOUT restarting the pod by watching `/tmp/target_load.json`
+(written by the experiment driver via `kubectl exec` to simulate workload drift):
+    {"cpu": 0.65, "mem": 256}
 
-Keeps memory allocated and runs a duty-cycled CPU burn loop so Kubernetes
-metrics-server (`kubectl top pods`) measures real, controllable CPU and memory usage.
+Initial load defaults to environment variables `CPU_CORES` and `MEM_MIB`.
+Keeps memory resident (pages touched) and runs duty-cycled CPU worker threads so
+Kubernetes `metrics-server` (`kubectl top pods`) measures real, changing usage.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import signal
 import sys
 import threading
 import time
+from pathlib import Path
 
 STOP = False
+TARGET_LOCK = threading.Lock()
+TARGET_CPU = 0.25
+TARGET_MEM_MIB = 64
+MAX_WORKERS = 2
+CONTROL_FILE = Path("/tmp/target_load.json")
 
 
 def _handle_stop(signum, frame):
@@ -26,13 +33,21 @@ def _handle_stop(signum, frame):
     STOP = True
 
 
-def _cpu_worker(duty: float) -> None:
-    """Burn CPU for `duty` fraction (0..1) of each 100ms period."""
+def _cpu_worker(worker_idx: int) -> None:
+    """Burn CPU for this worker's share of TARGET_CPU on a 100ms duty cycle."""
     period = 0.1
-    x = 1.0001
+    x = 1.0001 + worker_idx * 0.1
     while not STOP:
+        with TARGET_LOCK:
+            cpu = TARGET_CPU
+        # Worker 0 handles [0, 1] cores; worker 1 handles (1, 2] cores
+        duty = min(1.0, max(0.0, cpu - worker_idx))
+        if duty <= 0.005:
+            time.sleep(period)
+            continue
+
         t0 = time.perf_counter()
-        busy = period * min(1.0, max(0.0, duty))
+        busy = period * duty
         while (time.perf_counter() - t0) < busy and not STOP:
             x = math.sin(x) * math.cos(x) + 1.0001
         rem = period - (time.perf_counter() - t0)
@@ -40,46 +55,70 @@ def _cpu_worker(duty: float) -> None:
             time.sleep(rem)
 
 
+def _resize_memory(blocks: list[bytearray], desired_mib: int) -> None:
+    """Grow or shrink resident memory blocks to `desired_mib` MiB."""
+    desired = max(16, int(desired_mib))
+    while len(blocks) < desired:
+        blk = bytearray(1024 * 1024)
+        for i in range(0, len(blk), 4096):
+            blk[i] = 1
+        blocks.append(blk)
+    while len(blocks) > desired:
+        blocks.pop()
+
+
 def main() -> None:
+    global TARGET_CPU, TARGET_MEM_MIB
+
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
 
     name = os.environ.get("WORKLOAD_NAME", "workload")
-    cpu_cores = float(os.environ.get("CPU_CORES", "0.25"))
-    mem_mib = float(os.environ.get("MEM_MIB", "64"))
+    TARGET_CPU = float(os.environ.get("CPU_CORES", "0.25"))
+    TARGET_MEM_MIB = int(round(float(os.environ.get("MEM_MIB", "64"))))
 
-    # Allocate resident memory in 1 MiB chunks and touch pages so RSS matches MEM_MIB
-    num_chunks = max(1, int(round(mem_mib)))
-    mem_blocks = [bytearray(1024 * 1024) for _ in range(num_chunks)]
-    for blk in mem_blocks:
-        for i in range(0, len(blk), 4096):
-            blk[i] = 1
+    mem_blocks: list[bytearray] = []
+    _resize_memory(mem_blocks, TARGET_MEM_MIB)
 
-    # Spawn enough threads to hit `cpu_cores` duty cycle
-    full_threads = int(cpu_cores)
-    rem_duty = cpu_cores - full_threads
     threads = []
-    for _ in range(full_threads):
-        t = threading.Thread(target=_cpu_worker, args=(1.0,), daemon=True)
-        t.start()
-        threads.append(t)
-    if rem_duty > 0.01:
-        t = threading.Thread(target=_cpu_worker, args=(rem_duty,), daemon=True)
+    for idx in range(MAX_WORKERS):
+        t = threading.Thread(target=_cpu_worker, args=(idx,), daemon=True)
         t.start()
         threads.append(t)
 
     print(
-        f"[{name}] started: target_cpu={cpu_cores:.2f} cores, target_mem={num_chunks} MiB",
+        f"[{name}] started: target_cpu={TARGET_CPU:.2f} cores, target_mem={TARGET_MEM_MIB} MiB",
         flush=True,
     )
 
-    # Periodically touch a few pages so memory remains resident and active
-    idx = 0
+    last_mtime = 0.0
+    tick = 0
     while not STOP:
-        blk = mem_blocks[idx % len(mem_blocks)]
-        blk[0] = (blk[0] + 1) % 255
-        idx += 1
-        time.sleep(1.0)
+        # Check for dynamic load updates without pod restart
+        if CONTROL_FILE.exists():
+            try:
+                mtime = CONTROL_FILE.stat().st_mtime
+                if mtime > last_mtime:
+                    data = json.loads(CONTROL_FILE.read_text(encoding="utf-8"))
+                    new_cpu = float(data.get("cpu", TARGET_CPU))
+                    new_mem = int(round(float(data.get("mem", TARGET_MEM_MIB))))
+                    with TARGET_LOCK:
+                        TARGET_CPU = max(0.02, min(float(MAX_WORKERS), new_cpu))
+                        TARGET_MEM_MIB = new_mem
+                    _resize_memory(mem_blocks, new_mem)
+                    last_mtime = mtime
+                    print(
+                        f"[{name}] updated load: target_cpu={TARGET_CPU:.2f}, target_mem={TARGET_MEM_MIB} MiB",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(f"[{name}] failed to read control file: {exc}", flush=True)
+
+        if mem_blocks:
+            blk = mem_blocks[tick % len(mem_blocks)]
+            blk[0] = (blk[0] + 1) % 255
+        tick += 1
+        time.sleep(0.5)
 
     print(f"[{name}] exiting cleanly", flush=True)
     sys.exit(0)
