@@ -71,10 +71,8 @@ interference:
   matrix_path: "data/sample_interference.json"
   # Proxy model parameters: penalty grows as combined resource usage nears node capacity
   proxy:
-    threshold_ratio: 0.50
+    threshold_ratio: 0.30
     max_penalty: 3.0
-    cpu_weight: 0.6
-    mem_weight: 0.4
 
 workload:
   # Gaussian step-to-step relative drift standard deviation
