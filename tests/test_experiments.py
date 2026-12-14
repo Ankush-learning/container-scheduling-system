@@ -4,6 +4,7 @@ import json
 
 from experiments.plot_results import generate_all_plots
 from experiments.run_sim import run_experiments
+from experiments.sweep_weights import run_w3_sweep
 
 
 def test_run_experiments_and_plots_mini_end_to_end(tmp_path):
@@ -41,3 +42,19 @@ def test_run_experiments_and_plots_mini_end_to_end(tmp_path):
     assert len(plots) == 6
     for p in plots:
         assert p.exists() and p.stat().st_size > 1000
+
+
+def test_w3_sweep_mini(tmp_path):
+    summary = run_w3_sweep(
+        w3_values=(0.0, 5.0),
+        scale=10,
+        num_seeds=2,
+        num_steps=5,
+        time_limit_seconds=2,
+        workers=1,
+        out_dir=tmp_path,
+        plot_out=tmp_path / "sweep.png",
+    )
+    assert len(summary) == 2
+    assert (tmp_path / "w3_sweep_summary.csv").exists()
+    assert (tmp_path / "sweep.png").exists()
