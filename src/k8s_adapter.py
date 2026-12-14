@@ -16,6 +16,7 @@ import json
 import logging
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -358,7 +359,7 @@ class K8sAdapter:
         return False
 
     def push_live_targets(self, targets: Mapping[str, Mapping[str, Any]]) -> None:
-        """Update `/tmp/target_load.json` inside running pods without restarting them."""
+        """Update `/tmp/target_load.json` inside running pods in parallel without restarts."""
         pods = self.core_api.list_namespaced_pod(
             self.namespace, label_selector=f"{APP_LABEL_KEY}={APP_LABEL_VAL}"
         ).items
@@ -370,13 +371,55 @@ class K8sAdapter:
             if wl and pod.status.phase == "Running":
                 wl_to_pod[wl] = pod.metadata.name
 
-        for wl, spec in targets.items():
+        def _push_one(item: Tuple[str, Mapping[str, Any]]) -> None:
+            wl, spec = item
             pod_name = wl_to_pod.get(wl)
             if not pod_name:
-                continue
+                return
             payload = json.dumps({"cpu": float(spec["cpu"]), "mem": float(spec["mem"])})
             cmd = [
                 "kubectl", "-n", self.namespace, "exec", pod_name, "--",
                 "sh", "-c", f"printf '%s' '{payload}' > /tmp/target_load.json",
             ]
             subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(targets)))) as pool:
+            list(pool.map(_push_one, targets.items()))
+
+    def get_pod_throughput(self) -> Dict[str, Dict[str, float]]:
+        """Read actual achieved CPU throughput (`/tmp/throughput.json`) from running pods."""
+        pods = self.core_api.list_namespaced_pod(
+            self.namespace, label_selector=f"{APP_LABEL_KEY}={APP_LABEL_VAL}"
+        ).items
+        wl_to_pod: Dict[str, str] = {}
+        for pod in pods:
+            if pod.metadata.deletion_timestamp is not None:
+                continue
+            wl = (pod.metadata.labels or {}).get(WORKLOAD_LABEL_KEY)
+            if wl and pod.status.phase == "Running":
+                wl_to_pod[wl] = pod.metadata.name
+
+        def _read_one(item: Tuple[str, str]) -> Tuple[str, Optional[Dict[str, float]]]:
+            wl, pod_name = item
+            cmd = [
+                "kubectl", "-n", self.namespace, "exec", pod_name, "--",
+                "cat", "/tmp/throughput.json",
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0 or not proc.stdout.strip():
+                return wl, None
+            try:
+                data = json.loads(proc.stdout.strip())
+                return wl, {
+                    "ops_per_sec": float(data.get("ops_per_sec", 0.0)),
+                    "ops_per_core": float(data.get("ops_per_core", 0.0)),
+                }
+            except Exception:
+                return wl, None
+
+        results: Dict[str, Dict[str, float]] = {}
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(wl_to_pod)))) as pool:
+            for wl, val in pool.map(_read_one, wl_to_pod.items()):
+                if val is not None:
+                    results[wl] = val
+        return results
