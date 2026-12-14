@@ -33,10 +33,8 @@ Write-Host "==> 4. Installing metrics-server with --kubelet-insecure-tls..."
 kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
 
 # Patch metrics-server for kind (self-signed kubelet certs + faster 15s metric resolution)
-kubectl -n kube-system patch deployment metrics-server --type=json -p='[
-  {"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"},
-  {"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--metric-resolution=15s"}
-]'
+$PatchFile = Join-Path $PSScriptRoot "metrics-server-patch.json"
+kubectl -n kube-system patch deployment metrics-server --type=json --patch-file $PatchFile
 
 Write-Host "==> 5. Waiting for metrics-server rollout..."
 kubectl -n kube-system rollout status deployment/metrics-server --timeout=180s
