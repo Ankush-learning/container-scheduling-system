@@ -28,8 +28,8 @@ import numpy as np
 from src.baselines import ALL_METHODS
 
 METHOD_LABELS: Dict[str, str] = {
-    "first_fit": "First Fit",
-    "best_fit": "Best Fit",
+    "first_fit": "First Fit (incr.)",
+    "best_fit": "Best Fit (incr.)",
     "ilp_no_interference": "ILP (no interf.)",
     "ilp_no_migration": "ILP (no mig.)",
     "ilp_full": "ILP (full)",
@@ -91,7 +91,7 @@ def _grouped_bar_panel(
         )
 
     ax.set_xticks(x)
-    ax.set_xticklabels([f"{sc} pods" for sc in scales])
+    ax.set_xticklabels([f"{sc} pods\n(fallback)" if sc > 25 else f"{sc} pods" for sc in scales])
     ax.set_ylabel(ylabel)
     ax.set_title(title)
     ax.grid(axis="y", linestyle="--", alpha=0.4)
@@ -166,7 +166,7 @@ def plot_step_traces(
         axes[1].plot(steps, cum_migs, label=label, color=color, linewidth=1.6)
         axes[2].plot(steps, nodes, label=label, color=color, linewidth=1.6)
 
-    axes[0].set_ylabel("Pairwise Interference")
+    axes[0].set_ylabel("Modelled Interference")
     axes[0].set_title(title)
     axes[0].grid(True, linestyle="--", alpha=0.4)
     axes[0].legend(ncol=3, fontsize=8)
@@ -197,14 +197,14 @@ def generate_all_plots(sim_dir: str | Path, out_dir: str | Path) -> List[Path]:
 
     generated: List[Path] = []
 
-    # 1. Interference vs scale
+    # 1. Modelled interference vs scale
     fig, ax = plt.subplots(figsize=(8, 4.8))
     _grouped_bar_panel(
         ax,
         summary_rows,
         "mean_interference",
-        ylabel="Mean pairwise interference per step",
-        title="Pairwise Interference vs. Cluster Scale (mean ± std)",
+        ylabel="Mean modelled pairwise interference per step",
+        title="Modelled Pairwise Interference vs. Cluster Scale (mean ± std)",
     )
     ax.legend(ncol=2, fontsize=9)
     fig.tight_layout()
@@ -285,7 +285,7 @@ def generate_all_plots(sim_dir: str | Path, out_dir: str | Path) -> List[Path]:
     # 5. Combined 2x2 summary dashboard
     fig, axes = plt.subplots(2, 2, figsize=(13, 9))
     _grouped_bar_panel(
-        axes[0, 0], summary_rows, "mean_interference", "Mean interference", "Pairwise Interference"
+        axes[0, 0], summary_rows, "mean_interference", "Mean modelled interference", "Modelled Pairwise Interference"
     )
     _grouped_bar_panel(
         axes[0, 1],
