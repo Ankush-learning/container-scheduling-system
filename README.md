@@ -1,10 +1,11 @@
 # Dynamic, Interference-Aware & Migration-Aware Container Placement (ILP on Kubernetes)
 
-A student research prototype that dynamically places containers onto Kubernetes worker nodes using **Integer Linear Programming (ILP)** with **PuLP (`2.9.0`)**, balancing three competing objectives:
+A reproducible student research prototype that dynamically places stateless containers across Kubernetes worker nodes using **Integer Linear Programming (ILP)** with **PuLP (`2.9.0`)**, evaluated both in a **20-seed multi-scale simulator** and live on a **3-worker `kind` Kubernetes cluster** with real `metrics-server` monitoring and real `nodeSelector` pod migrations.
 
-1. **Node consolidation** — pack workloads onto fewer active worker nodes (`w1`).
-2. **Pairwise interference reduction** — avoid co-locating containers that degrade each other's performance (`w2`).
-3. **Migration awareness** — migrate containers only when the benefit outweighs a **memory-proportional migration cost** (`w3`), guarded by a demand-change trigger and per-container **hysteresis** to prevent thrashing.
+The placement engine balances three competing goals:
+1. **Node consolidation (`w1`)** — use fewer active worker nodes.
+2. **Pairwise interference reduction (`w2`)** — separate co-located containers that degrade each other's performance (using either a dynamic resource-pressure **proxy** or a **measured pairwise slowdown matrix** from Docker `stress-ng` benchmarks).
+3. **Migration awareness (`w3`)** — move a container only when the placement gain outweighs a **memory-proportional migration cost**, guarded by a **demand-change trigger** and per-container **hysteresis** to prevent thrashing.
 
 ---
 
@@ -12,35 +13,47 @@ A student research prototype that dynamically places containers onto Kubernetes 
 
 ```mermaid
 flowchart LR
-    M["1. Monitor<br/>(Simulator or kubectl top)"] --> D{"2. Demand change<br/>&gt; threshold?"}
+    M["1. Monitor<br/>(Simulator or k8s metrics-server)"] --> D{"2. Any container demand<br/>change &gt; threshold?"}
     D -- "No" --> S["Skip re-optimization<br/>(0 migrations)"]
     D -- "Yes" --> I["3. Estimate Pairwise<br/>Interference<br/>(Proxy or Measured JSON)"]
     I --> O["4. Solve Placement<br/>(ILP via PuLP/CBC<br/>or Greedy Fallback)"]
-    O --> H["5. Apply Hysteresis<br/>&amp; Migration Check"]
+    O --> H["5. Hysteresis Check<br/>&amp; Migration Diff"]
     H --> A["6. Apply Placement<br/>(Patch Deployment nodeSelector)"]
-    A --> L["7. Log Metrics CSV"]
+    A --> L["7. Record Unified StepMetric CSV"]
 ```
 
-### ILP Formulation (`src/model.py`)
+### How Each Component Works (Viva Quick Reference)
 
-Given containers $C$, worker nodes $N$, logical node capacities $(\text{CPU}_m, \text{MEM}_m)$, headroom factor $\alpha = 0.80$, pairwise interference matrix $P_{a,b} \ge 0$, and current placement $\text{prev}(c)$:
+| Component | File | Purpose |
+|---|---|---|
+| **Config & Scaling** | `config.yaml`, `src/config.py` | Stores logical node capacities (`3 × 4 CPU / 4096 MiB` for `kind`), `80%` headroom limit, ILP weights (`w1=10, w2=2, w3=5`), thresholds (`change_threshold=0.15`, `hysteresis_steps=5`), interference source (`proxy`/`matrix`), and per-scale/auto-scale cluster sizing for 10, 25, 50+ containers. |
+| **Interference Model** | `src/interference.py` | Switchable pairwise penalty estimator: **`matrix`** loads symmetric penalties from JSON (`data/measured_interference.json`), while **`proxy`** increases pairwise penalty linearly once two containers' combined CPU or memory usage exceeds 30% of node capacity. |
+| **ILP Model** | `src/model.py` | Builds and solves the PuLP `2.9.0` CBC model with binary variables `x[c][m]`, `used[m]`, linearized co-location `same[i][m] >= x[a][m] + x[b][m] - 1`, memory-proportional migration `moved[c] * (mem_mib / 1024)`, hysteresis locks (with automatic overload relaxation), wall-clock time limit, and honest `Optimal` / `TimeLimitFeasible` / `TimeLimitNoSolution` reporting. |
+| **Baselines & Fallback** | `src/baselines.py` | Implements **First Fit**, **Best Fit**, **ILP without interference** (`w2=0`), **ILP without migration** (`w3=0`, no hysteresis), **Full ILP**, and an incremental objective-aware **Greedy Fallback** when problem scale exceeds practical CBC limits (`N > 25`) or CBC times out without a feasible solution. |
+| **Workload & Simulator** | `src/workload.py`, `src/simulator.py` | Seeded mean-reverting drifting workload generator across 4 profiles (`cpu-heavy`, `mem-heavy`, `mixed`, `light`) and a 100-step time loop enforcing threshold triggers and per-container hysteresis. |
+| **Unified Metrics** | `src/metrics.py` | Shared `StepMetric` CSV schema used identically by both Phase 2 simulated experiments and Phase 4 real Kubernetes runs (`nodes_used`, `total_interference`, `migration_count`, `migration_cost`, `overloaded_nodes`, `over_headroom_nodes`, `reoptimized`, `solve_time_sec`, `status`). |
+| **Live Kubernetes Layer** | `src/k8s_adapter.py`, `src/controller.py` | Uses the official `kubernetes` Python client to deploy stateless workload Deployments (`replicas=1`, explicit requests/limits), query live usage from `metrics.k8s.io/v1beta1`, patch `spec.template.spec.nodeSelector["kubernetes.io/hostname"]` to migrate pods, and drive live load changes via `/tmp/target_load.json` without spurious pod restarts. |
 
-- **Binary decision variables**:
-  - $x_{c,m} \in \{0,1\}$: container $c$ runs on node $m$.
-  - $y_m \in \{0,1\}$: node $m$ is active (hosts at least one container).
-  - $s_{(a,b),m} \in \{0,1\}$: auxiliary variable equal to $1$ if both $a$ and $b$ are placed on node $m$ (for pairs with $P_{a,b} > 0$).
-  - $z_c \in \{0,1\}$: equal to $1$ if container $c$ migrates away from $\text{prev}(c)$.
+### Mathematical ILP Formulation (`src/model.py`)
+
+Given containers $C$, worker nodes $N$, logical capacities $(\text{CPU}_m, \text{MEM}_m)$, headroom $\alpha = 0.80$, pairwise penalties $P_{a,b} \ge 0$, and previous placement $\text{prev}(c)$:
+
+- **Decision variables**:
+  - $x_{c,m} \in \{0,1\}$: container $c$ assigned to node $m$.
+  - $y_m \in \{0,1\}$: node $m$ active.
+  - $s_{(a,b),m} \in \{0,1\}$: both $a$ and $b$ co-located on node $m$ (created only for pairs with $P_{a,b} > 0$).
+  - $z_c \in \{0,1\}$: container $c$ moved from $\text{prev}(c)$.
 
 - **Objective**:
 $$\min \; w_1 \sum_{m \in N} y_m + w_2 \sum_{(a,b)} \sum_{m \in N} P_{a,b}\, s_{(a,b),m} + w_3 \sum_{c \in C} \frac{\text{mem}_c}{1024}\, z_c$$
 
 - **Constraints**:
-  1. **Single placement**: $\sum_{m \in N} x_{c,m} = 1 \quad \forall c \in C$.
+  1. **Exact assignment**: $\sum_{m \in N} x_{c,m} = 1 \quad \forall c \in C$.
   2. **Logical capacity with 80% headroom**:
      $$\sum_{c \in C} \text{cpu}_c\, x_{c,m} \le \alpha \cdot \text{CPU}_m \cdot y_m, \qquad \sum_{c \in C} \text{mem}_c\, x_{c,m} \le \alpha \cdot \text{MEM}_m \cdot y_m \quad \forall m \in N.$$
-  3. **Pairwise interference linearization**: $s_{(a,b),m} \ge x_{a,m} + x_{b,m} - 1 \quad \forall (a,b), m$.
+  3. **Linearized pairwise interference**: $s_{(a,b),m} \ge x_{a,m} + x_{b,m} - 1 \quad \forall (a,b), m$.
   4. **Migration indicator**: $z_c \ge 1 - x_{c,\text{prev}(c)} \quad \forall c \in C$.
-  5. **Hysteresis lock**: $x_{c,\text{prev}(c)} = 1$ for containers migrated fewer than `hysteresis_steps` ago (automatically relaxed if keeping locked containers pinned would violate node headroom).
+  5. **Hysteresis lock**: $x_{c,\text{prev}(c)} = 1$ if $t - t^{\text{last\_mig}}_c < H$ (relaxed automatically only if keeping locked containers pinned makes node headroom infeasible).
 
 ---
 
@@ -48,64 +61,91 @@ $$\min \; w_1 \sum_{m \in N} y_m + w_2 \sum_{(a,b)} \sum_{m \in N} P_{a,b}\, s_{
 
 ```text
 container-scheduling-system/
-├── config.yaml                  # node capacities, cluster scaling, ILP weights, thresholds, interference config
-├── requirements.txt             # pinned Python dependencies (pulp==2.9.0, PyYAML, numpy, matplotlib, pytest)
+├── config.yaml                  # node capacities, cluster scaling, ILP weights, thresholds, interference source
+├── requirements.txt             # pinned dependencies (pulp==2.9.0, PyYAML, numpy, matplotlib, kubernetes, pytest)
+├── docker/
+│   ├── Dockerfile               # alpine:3.20 + stress-ng + python3 workload image (placement-workload:v1)
+│   └── workload_runner.py       # dynamic CPU/memory load runner with live /tmp/target_load.json updates
+├── k8s/
+│   ├── kind-config.yaml         # 1 control-plane + 3 worker nodes
+│   ├── metrics-server-patch.json # --kubelet-insecure-tls + --metric-resolution=15s
+│   ├── setup_cluster.ps1        # Windows cluster setup script (builds image, creates kind, installs metrics-server)
+│   ├── setup_cluster.sh         # Linux/WSL2 equivalent setup script
+│   └── teardown_cluster.ps1     # delete kind cluster
 ├── data/
-│   ├── sample_interference.json # synthetic test fixture for matrix mode
-│   └── measured_interference.json # (Phase 3) real pairwise slowdown matrix from Docker stress-ng tests
+│   ├── sample_interference.json   # synthetic fixture for matrix-mode unit tests
+│   └── measured_interference.json # Phase 3 real pairwise slowdown matrix (Docker + stress-ng)
 ├── src/
-│   ├── config.py                # YAML loader + per-scale / auto-scale cluster builder
-│   ├── interference.py          # switchable pairwise interference (proxy vs JSON matrix)
-│   ├── model.py                 # PuLP 2.9.0 ILP formulation + CBC time limit + solve-time logging
-│   ├── baselines.py             # First Fit, Best Fit, ILP-no-interference, ILP-no-migration, Greedy Fallback
-│   ├── workload.py              # seeded synthetic workload generator (4 profiles, drifting CPU/mem)
-│   ├── metrics.py               # unified per-step CSV schema for simulation and Kubernetes runs
-│   ├── simulator.py             # 100-step pure-Python time loop with threshold trigger & hysteresis
-│   ├── k8s_adapter.py           # (Phase 4) Kubernetes API & metrics-server adapter
-│   └── controller.py            # (Phase 4) live cluster control loop
+│   ├── config.py
+│   ├── interference.py
+│   ├── model.py
+│   ├── baselines.py
+│   ├── workload.py
+│   ├── metrics.py
+│   ├── simulator.py
+│   ├── k8s_adapter.py
+│   └── controller.py
 ├── experiments/
-│   ├── run_sim.py               # Phase 2: multi-seed, multi-scale simulation + raw ILP scalability probe
-│   ├── plot_results.py          # matplotlib plots for simulation and real-cluster CSVs
-│   ├── measure_interference.py  # (Phase 3) Docker stress-ng pairwise slowdown benchmark
-│   └── run_k8s.py               # (Phase 4) real kind-cluster comparison
-├── tests/                       # unit & integration tests (pytest)
-└── results/                     # real generated CSVs, metadata JSON, and plots
+│   ├── run_sim.py               # Phase 2: 20-seed multi-scale simulation + raw ILP scalability probe
+│   ├── measure_interference.py  # Phase 3: Docker stress-ng solo + pair slowdown benchmark
+│   ├── run_k8s.py               # Phase 4: live kind-cluster comparison
+│   └── plot_results.py          # matplotlib plotting (shared across sim and k8s CSVs)
+├── tests/                       # 43 automated unit & integration tests (pytest)
+└── results/
+    ├── sim/                     # Phase 2 CSVs + run_metadata.json
+    ├── interference/            # Phase 3 raw & summary CSVs
+    ├── k8s/                     # Phase 4 per-step CSVs, k8s_summary.csv, k8s_metadata.json
+    └── plots/                   # All generated PNG figures
 ```
 
 ---
 
-## Setup & Reproduction
+## Setup & Full Reproduction Guide
 
-### Prerequisites (Windows + WSL2 + Docker Desktop)
-- Python **3.10+** (verified on Python `3.12.10`)
-- WSL2 + Docker Desktop (required for Phases 3–4)
-- `kind` and `kubectl` (required for Phase 4)
+### 1. Prerequisites
+- **OS**: Windows 11 with **WSL2** + **Docker Desktop** (or Linux with Docker).
+- **Tools**: Python `3.10+` (tested on `3.12.10`), `docker`, `kind`, `kubectl`.
 
-### Local Python Environment
+### 2. Install Pinned Python Environment & Run Tests
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-### Reproducing Phase 2 Simulated Experiments
+### 3. Reproduce Phase 2 (20-Seed Simulated Experiments + Plots)
 ```powershell
-# Run 20 seeds (0..19) across scales 10, 25, 50 containers (100 steps each) + raw ILP scalability probe
-.\.venv\Scripts\python.exe -m experiments.run_sim --scales 10 25 50 --seeds 20 --steps 100 --time-limit 2 --max-ilp-containers 25 --out-dir results/sim
-
-# Regenerate all matplotlib plots from CSVs
+.\.venv\Scripts\python.exe -m experiments.run_sim --scales 10 25 50 --seeds 20 --steps 100 --time-limit 2 --max-ilp-containers 25 --out-dir results/sim --scalability-time-limit 10
 .\.venv\Scripts\python.exe -m experiments.plot_results --sim-dir results/sim --out-dir results/plots
+```
+
+### 4. Reproduce Phase 3 (Real Docker Pairwise Interference Matrix)
+*(Requires Docker Desktop running.)*
+```powershell
+.\.venv\Scripts\python.exe -m experiments.measure_interference --repeats 3 --duration 6 --cpuset 0-1
+```
+
+### 5. Reproduce Phase 4 (Real 3-Worker `kind` Kubernetes Cluster Experiment)
+*(Requires Docker Desktop running.)*
+```powershell
+# Create 1 control-plane + 3 workers, load placement-workload:v1, install metrics-server (--kubelet-insecure-tls)
+.\k8s\setup_cluster.ps1
+
+# Run all 5 methods on the live cluster using the Phase 3 measured interference matrix
+.\.venv\Scripts\python.exe -m experiments.run_k8s --steps 10 --containers 10 --seed 42 --settle-seconds 16 --interference matrix --out-dir results/k8s --plots-dir results/plots
+
+# Optional cleanup when finished
+.\k8s\teardown_cluster.ps1
 ```
 
 ---
 
 ## Phase 2 Results: Simulated Multi-Seed Experiments
 
-All numbers below come from a real run (`results/sim/run_metadata.json`):
-- **Seeds**: `0..19` (20 seeds per scale)
-- **Steps**: `100` per run, `change_threshold = 0.15`, `hysteresis_steps = 5`, `headroom_ratio = 0.80`
-- **Cluster scaling**: `10 pods -> 3 nodes`, `25 pods -> 8 nodes`, `50 pods -> 15 nodes` (each node `4.0` CPU, `4096` MiB)
-- **Weights**: `w1 = 10`, `w2 = 2`, `w3 = 5`, `interference = proxy`, per-solve ILP `time_limit = 2s`, greedy fallback enabled at `N > 25` or when CBC finds no feasible incumbent within the time limit.
+All numbers come from a real run logged in `results/sim/run_metadata.json` (`results/sim/sim_runs.csv`, `results/sim/sim_summary.csv`):
+- **Seeds**: `0..19` (20 seeds per scale), **Steps**: `100` per run.
+- **Config**: `headroom_ratio=0.80`, `w1=10`, `w2=2`, `w3=5`, `change_threshold=0.15`, `hysteresis_steps=5`, `interference=proxy`, per-solve ILP `time_limit=2s`, greedy fallback at `N > 25` or on timeout without incumbent.
+- **Cluster scaling**: `10 pods -> 3 nodes`, `25 pods -> 8 nodes`, `50 pods -> 15 nodes` (each node `4.0` CPU, `4096` MiB).
 
 | Scale (Nodes) | Method | Active Nodes | Mean Interference | Total Migrations | Migration Cost (GiB) | Overloaded | Mean Solve Time (s) | TimeLimit % | Fallback % |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -129,7 +169,7 @@ All numbers below come from a real run (`results/sim/run_metadata.json`):
 
 ### Where Exact ILP Stops Being Practical (Raw CBC Scalability, No Fallback, 10s Cap)
 
-Data from `results/sim/ilp_scalability.csv` (5 seeds `0..4`):
+Measured across 5 seeds (`0..4`) in `results/sim/ilp_scalability.csv`:
 
 | Containers | Nodes | Nonzero Pairs | Cold-start `init` (s) | `init` TimeLimit % | Warm `reopt` (s) | `reopt` TimeLimit % |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -142,7 +182,8 @@ Data from `results/sim/ilp_scalability.csv` (5 seeds `0..4`):
 
 ![Solve Time & Raw ILP Scalability](results/plots/solve_time_vs_scale.png)
 
-- **Key observation**: Because pairwise linearization introduces $O(N^2 \cdot M)$ binary variables (`same[i][m]`), exact cold-start ILP hits the 10s limit by 15 containers (due to homogeneous node symmetry), while warm migration-aware re-optimization remains practical up to **20–25 containers** and hits 80–100% time limits at 35–50 containers. Enabling the incremental greedy fallback above 25 containers keeps solve time at `~1 ms` while still reducing interference by `16.6%` and migration cost by `31×` versus First Fit / Best Fit.
+- **Practicality boundary**: Because pairwise linearization adds $O(N^2 \cdot M)$ binary variables (`same[i][m]`), cold-start ILP hits the 10s cap at **15 containers** (node permutation symmetry), while warm migration-aware re-optimization stays practical up to **20–25 containers** (`0.73s` at 20, `3.48s` with 20% timeouts at 25) and becomes impractical at **35–50 containers** (80–100% timeouts).
+- Activating the incremental greedy fallback above 25 containers keeps solve time at `~1 ms` at 50 containers while still cutting interference by `16.6%` (`9.56` vs `11.46`) and migration cost by `31×` (`13.89` vs `432.30` GiB) compared to First Fit / Best Fit.
 
 ![Interference vs Scale](results/plots/interference_vs_scale.png)
 ![Migrations vs Scale](results/plots/migrations_vs_scale.png)
@@ -153,13 +194,7 @@ Data from `results/sim/ilp_scalability.csv` (5 seeds `0..4`):
 
 ## Phase 3 Results: Real Interference Measurements (Docker + `stress-ng`)
 
-Measured on this laptop using `experiments/measure_interference.py` (`--repeats 3 --duration 6 --cpuset 0-1`, image `placement-workload:v1` based on `alpine:3.20` + `stress-ng 0.17.08`). Containers were pinned to the same 2-core slice (`--cpuset-cpus=0-1`) so co-located pairs genuinely contend for shared CPU/cache/memory resources.
-
-- **Reproduce**:
-  ```powershell
-  .\.venv\Scripts\python.exe -m experiments.measure_interference --repeats 3 --duration 6 --cpuset 0-1
-  ```
-- **Outputs**: `data/measured_interference.json` (directly loadable by setting `interference.source: "matrix"` in `config.yaml`), `results/interference/raw_measurements.csv`, and `results/interference/pair_summary.csv`.
+Measured via `experiments/measure_interference.py` (`--repeats 3 --duration 6 --cpuset 0-1`, image `placement-workload:v1` with `stress-ng 0.17.08`). Containers were pinned to the same 2-core slice (`--cpuset-cpus=0-1`) so co-located pairs genuinely contend on shared cores/cache/memory. Full data in `data/measured_interference.json` and `results/interference/`.
 
 ### Solo Baselines (3 repeats each)
 
@@ -188,17 +223,39 @@ Measured on this laptop using `experiments/measure_interference.py` (`--repeats 
 ![Measured Interference Heatmap](results/plots/measured_interference_heatmap.png)
 
 **Honest Noise & Validity Assessment**:
-- `max_baseline_CV = 7.6%`, `median_pair_CV = 9.1%`: pinning to `--cpuset-cpus=0-1` kept variance low enough to separate heavy-heavy contention (`1.02–1.10`) cleanly from heavy-light (`0.12–0.19`) and light-light (`0.09`).
-- Caveat: on a 2-core pinned slice, `stress-ng --vm 2` also saturates 2 CPU threads while writing memory, so `cpu-heavy | mem-heavy` (`1.024`) reflects shared CPU scheduling plus memory contention rather than pure isolated DRAM bandwidth; `mem-heavy | mem-heavy` (`1.095`) shows ~7% extra memory/cache penalty above pure CPU sharing (`1.029`). Laptop thermal/turbo frequency scaling accounts for the 7.6% baseline CV on `cpu-heavy`.
+- `max_baseline_CV = 7.6%`, `median_pair_CV = 9.1%`: pinning to `--cpuset-cpus=0-1` made the matrix reproducible enough to clearly distinguish heavy-heavy contention (`1.02–1.10`) from heavy-light (`0.12–0.19`) and light-light (`0.09`).
+- Caveat: on a 2-core pinned slice, `stress-ng --vm 2` also consumes 2 full CPU threads while writing memory, so `cpu-heavy | mem-heavy` (`1.024`) includes both CPU time-sharing and memory-bus contention, while `mem-heavy | mem-heavy` (`1.095`) captures an additional ~7% memory/LLC penalty above pure CPU sharing (`1.029`). Laptop thermal/turbo throttling explains the 7.6% baseline CV on `cpu-heavy`.
 
-## Phase 4 Results: Real Kubernetes (`kind`) Prototype (Pending)
-*Will be updated after running `experiments/run_k8s.py`.*
+---
+
+## Phase 4 Results: Real Kubernetes (`kind`) Prototype
+
+Executed live on a 4-node `kind` cluster (`kind-control-plane` + `kind-worker`, `kind-worker2`, `kind-worker3`, Kubernetes `v1.32.2`, `metrics-server` with `--kubelet-insecure-tls` and `--metric-resolution=15s`).
+- **Config (`results/k8s/k8s_metadata.json`)**: `10` stateless Deployments (`replicas=1`, explicit CPU/memory requests & limits), `10` dynamic steps, `seed=42`, `settle_seconds=16`, logical worker capacity `4.0` CPU / `4096` MiB (`80%` headroom), interference source = **`matrix`** (`data/measured_interference.json`), `w1=10`, `w2=2`, `w3=5`, `change_threshold=0.15`, `hysteresis_steps=5`.
+- **Per-step CSVs** (same schema as simulation): `results/k8s/k8s_<method>.csv` and `results/k8s/k8s_summary.csv`.
+
+| Method | Mean Active Nodes | Mean Interference | Total Pod Migrations | Migration Cost (GiB) | Overloaded Node-Steps | Re-optimizations | Mean Solve Time (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| First Fit | 2.00 | 14.699 | 20 | 4.74 | 0 | 10 | 0.0000 |
+| Best Fit | 2.00 | 15.761 | 25 | 5.61 | 0 | 10 | 0.0000 |
+| ILP (no interf.) | 1.90 | 15.556 | 9 | 1.61 | 0 | 10 | 0.1517 |
+| ILP (no mig.) | 3.00 | 7.865 | 71 | 13.42 | 0 | 10 | 6.4144 |
+| **ILP (full)** | **3.00** | **8.024** | **0** | **0.00** | **0** | **10** | **2.5360** |
+
+![Phase 4 Real Kubernetes Comparison](results/plots/k8s_comparison.png)
+![Phase 4 Real Kubernetes Step Trajectories](results/plots/step_traces_k8s.png)
+
+### Key Takeaways from the Live `kind` Experiment
+- **Interference vs. consolidation**: `First Fit` (`14.70`), `Best Fit` (`15.76`), and `ILP (no interf.)` (`15.56`, spiking to `31.60` when consolidating onto 1 node at step 9) suffer roughly **2× higher pairwise interference** than `ILP (full)` (`8.02`).
+- **Migration cost prevents thrashing**: `ILP (no mig.)` achieves marginally lower interference (`7.865` vs `8.024`, a `2%` difference), **but triggers 71 pod restarts (`13.42` GiB moved) in just 10 steps** by shuffling pods across symmetric nodes. `ILP (full)` recognizes that the `0.159` interference gap (`w2 * 0.159 = 0.318`) does not justify the memory-proportional migration cost and avoids all unnecessary restarts (`0` migrations).
+- **Live Kubernetes observation**: On step 0 of `best_fit`, patching 7 Deployments simultaneously caused one 90s rollout-readiness wait timeout due to concurrent container recreation on the single-laptop Docker engine; `ilp_full` avoided this completely by eliminating unnecessary migrations.
 
 ---
 
 ## Limitations
-- **Shared laptop CPU**: All Docker containers and `kind` worker nodes share one physical laptop CPU/memory hierarchy, so measured interference can include host-level contention and background OS noise.
-- **Logical capacities**: Worker node capacities (`4.0` CPU, `4096` MiB) are enforced logically by the ILP/controller rather than representing physically isolated machines.
-- **Small scale**: Exact ILP with pairwise linearization scales only to ~20–25 containers with CBC; larger clusters rely on the greedy fallback.
-- **Stateless migration only**: Kubernetes migration is implemented by patching a Deployment's `nodeSelector` (`kubernetes.io/hostname`), which recreates the pod on the target node without live memory checkpoint/restore.
-- **Synthetic workloads**: Workload traces and `stress-ng` containers model resource profiles synthetically rather than replaying production microservice traffic.
+
+1. **Shared laptop CPU & memory**: All Docker containers (Phase 3) and all 4 `kind` nodes (Phase 4) run on a single ASUS TUF A15 laptop (16 logical CPUs, ~7.66 GiB allocated to Docker Desktop WSL2). Even with CPU pinning (`--cpuset-cpus=0-1`), background OS processes and laptop thermal/turbo frequency scaling introduce variance (~7.6% baseline CV).
+2. **Logical capacities**: The `4.0` CPU / `4096` MiB per-node capacities in `config.yaml` are logical limits enforced by our ILP and controller rather than physically separate bare-metal hosts.
+3. **Small scale & solver bottleneck**: Exact ILP with linearized pairwise variables (`O(N^2 * M)`) using open-source CBC solves reliably up to ~20–25 containers; larger clusters (`N = 35, 50`) hit solver time limits and require the incremental greedy fallback.
+4. **Stateless migration only**: Kubernetes migrations are implemented by patching a Deployment's `nodeSelector` (`kubernetes.io/hostname`) with `strategy.type=Recreate`, which terminates and recreates the pod on the target node. In-memory state is lost (no live CRIU checkpoint/restore), and migration cost is modeled as a linear function of pod memory size rather than measured network transfer time.
+5. **Synthetic workloads & `metrics-server` lag**: Both the 100-step simulator traces and the live `workload_runner.py` / `stress-ng` pods are synthetic approximations rather than real microservice traffic traces. In Phase 4, `metrics-server` scrapes on a 15-second window, so newly migrated pods briefly fall back to their configured target demands until the next scrape cycle.
