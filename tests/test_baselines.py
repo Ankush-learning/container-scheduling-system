@@ -102,6 +102,42 @@ def test_first_fit_and_best_fit_zero_migration_when_nothing_changes():
         assert compute_migration_stats(p1, p2, containers) == (0, 0.0)
 
 
+@pytest.mark.parametrize("method", ("first_fit", "best_fit"))
+def test_incremental_baselines_only_migrate_overloaded_nodes(method):
+    cfg = load_config()
+    nodes = {
+        "node-0": {"cpu": 4.0, "mem": 4096.0},
+        "node-1": {"cpu": 4.0, "mem": 4096.0},
+        "node-2": {"cpu": 4.0, "mem": 4096.0},
+    }
+    placer = make_placer(method, cfg)
+
+    # Current placement spans node-0 and node-1 without overloading either (headroom = 3.2 CPU)
+    current = {"c0": "node-0", "c1": "node-0", "c2": "node-1"}
+    mild_change = {
+        "c0": {"cpu": 1.2, "mem": 256.0},
+        "c1": {"cpu": 1.2, "mem": 1024.0},
+        "c2": {"cpu": 0.6, "mem": 512.0},
+    }
+    # Even though c2 would pack onto node-0 from scratch, incremental baseline must NOT move it!
+    res_no_overload = placer.place(mild_change, nodes, current=current)
+    assert res_no_overload.placement == current
+    assert compute_migration_stats(current, res_no_overload.placement, mild_change) == (0, 0.0)
+
+    # Now node-0 overloads (2.0 + 2.0 = 4.0 > 3.2): only c0 (smallest mem on node-0) should move
+    overloaded = {
+        "c0": {"cpu": 2.0, "mem": 256.0},
+        "c1": {"cpu": 2.0, "mem": 1024.0},
+        "c2": {"cpu": 0.6, "mem": 512.0},
+    }
+    res_overload = placer.place(overloaded, nodes, current=current)
+    assert res_overload.placement is not None
+    assert res_overload.placement["c1"] == "node-0"
+    assert res_overload.placement["c2"] == "node-1"
+    assert res_overload.placement["c0"] != "node-0"
+    assert compute_migration_stats(current, res_overload.placement, overloaded)[0] == 1
+
+
 def test_greedy_fallback_respects_headroom_interference_and_locks():
     nodes = {"node-0": {"cpu": 4.0, "mem": 4096.0}, "node-1": {"cpu": 4.0, "mem": 4096.0}}
     containers = {

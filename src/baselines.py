@@ -32,23 +32,14 @@ ALL_METHODS = (
 )
 
 
-def first_fit_place(
+def _first_fit_scratch(
     containers: Mapping[str, Mapping[str, Any]],
     nodes: Mapping[str, Mapping[str, float]],
-    headroom_ratio: float = 0.80,
-) -> PlacementResult:
-    """Place each container on the first node that satisfies CPU & memory headroom."""
-    t0 = time.perf_counter()
+    limits: Mapping[str, Mapping[str, float]],
+) -> Optional[Dict[str, str]]:
+    """Place all containers from scratch onto the first node with enough headroom."""
     load = {m: {"cpu": 0.0, "mem": 0.0} for m in nodes}
-    limits = {
-        m: {
-            "cpu": headroom_ratio * float(cap["cpu"]),
-            "mem": headroom_ratio * float(cap["mem"]),
-        }
-        for m, cap in nodes.items()
-    }
     placement: Dict[str, str] = {}
-
     for c, need in containers.items():
         c_cpu = float(need["cpu"])
         c_mem = float(need["mem"])
@@ -64,12 +55,118 @@ def first_fit_place(
                 placed = True
                 break
         if not placed:
-            return PlacementResult(
-                placement=None,
-                status="Infeasible",
-                objective=None,
-                solve_time_sec=time.perf_counter() - t0,
-            )
+            return None
+    return placement
+
+
+def _incremental_repair(
+    containers: Mapping[str, Mapping[str, Any]],
+    nodes: Mapping[str, Mapping[str, float]],
+    limits: Mapping[str, Mapping[str, float]],
+    current: Mapping[str, str],
+    choose_node: str,
+) -> Optional[Dict[str, str]]:
+    """Keep existing placement intact and migrate ONLY containers on overloaded nodes.
+
+    Evicts smallest-memory containers first from any node exceeding headroom,
+    then re-places only the evicted/new containers using `first_fit` or `best_fit`.
+    """
+    load = {m: {"cpu": 0.0, "mem": 0.0} for m in nodes}
+    node_members: Dict[str, list[str]] = {m: [] for m in nodes}
+    placement: Dict[str, str] = {}
+    unplaced: list[str] = []
+
+    for c in containers:
+        old_m = current.get(c)
+        if old_m in nodes:
+            load[old_m]["cpu"] += float(containers[c]["cpu"])
+            load[old_m]["mem"] += float(containers[c]["mem"])
+            node_members[old_m].append(c)
+            placement[c] = old_m
+        else:
+            unplaced.append(c)
+
+    # Evict only from nodes that violate headroom (smallest memory first = fairest migration cost)
+    for m in nodes:
+        while (
+            load[m]["cpu"] > limits[m]["cpu"] + 1e-9
+            or load[m]["mem"] > limits[m]["mem"] + 1e-9
+        ):
+            if not node_members[m]:
+                return None
+            evict = min(node_members[m], key=lambda c: (float(containers[c]["mem"]), c))
+            node_members[m].remove(evict)
+            load[m]["cpu"] -= float(containers[evict]["cpu"])
+            load[m]["mem"] -= float(containers[evict]["mem"])
+            del placement[evict]
+            unplaced.append(evict)
+
+    # Re-place only unplaced/evicted containers
+    for c in unplaced:
+        c_cpu = float(containers[c]["cpu"])
+        c_mem = float(containers[c]["mem"])
+        chosen: Optional[str] = None
+        best_score: Optional[float] = None
+
+        for m in nodes:
+            rem_cpu = limits[m]["cpu"] - (load[m]["cpu"] + c_cpu)
+            rem_mem = limits[m]["mem"] - (load[m]["mem"] + c_mem)
+            if rem_cpu >= -1e-9 and rem_mem >= -1e-9:
+                if choose_node == "first_fit":
+                    chosen = m
+                    break
+                score = (max(0.0, rem_cpu) / limits[m]["cpu"]) + (
+                    max(0.0, rem_mem) / limits[m]["mem"]
+                )
+                if best_score is None or score < best_score:
+                    best_score = score
+                    chosen = m
+
+        if chosen is None:
+            return None
+
+        load[chosen]["cpu"] += c_cpu
+        load[chosen]["mem"] += c_mem
+        node_members[chosen].append(c)
+        placement[c] = chosen
+
+    return placement
+
+
+def first_fit_place(
+    containers: Mapping[str, Mapping[str, Any]],
+    nodes: Mapping[str, Mapping[str, float]],
+    headroom_ratio: float = 0.80,
+    current: Optional[Mapping[str, str]] = None,
+) -> PlacementResult:
+    """Fair incremental First Fit: keeps current placement and fixes only overloaded nodes.
+
+    When `current` is None (initial placement), runs standard First Fit from scratch.
+    If incremental repair cannot fit an evicted container due to fragmentation, falls
+    back to scratch First Fit.
+    """
+    t0 = time.perf_counter()
+    limits = {
+        m: {
+            "cpu": headroom_ratio * float(cap["cpu"]),
+            "mem": headroom_ratio * float(cap["mem"]),
+        }
+        for m, cap in nodes.items()
+    }
+
+    placement: Optional[Dict[str, str]] = None
+    if current:
+        placement = _incremental_repair(containers, nodes, limits, current, choose_node="first_fit")
+    if placement is None:
+        placement = _first_fit_scratch(containers, nodes, limits)
+
+    if placement is None:
+        return PlacementResult(
+            placement=None,
+            status="Infeasible",
+            objective=None,
+            solve_time_sec=time.perf_counter() - t0,
+        )
 
     return PlacementResult(
         placement=placement,
@@ -79,28 +176,14 @@ def first_fit_place(
     )
 
 
-def best_fit_place(
+def _best_fit_scratch(
     containers: Mapping[str, Mapping[str, Any]],
     nodes: Mapping[str, Mapping[str, float]],
-    headroom_ratio: float = 0.80,
-) -> PlacementResult:
-    """Place each container on the feasible node with least remaining headroom.
-
-    Remaining headroom is scored by normalized residual capacity:
-        (rem_cpu / limit_cpu) + (rem_mem / limit_mem)
-    so CPU and memory contribute equally regardless of units (cores vs MiB).
-    """
-    t0 = time.perf_counter()
+    limits: Mapping[str, Mapping[str, float]],
+) -> Optional[Dict[str, str]]:
+    """Place all containers from scratch onto the feasible node with tightest remaining headroom."""
     load = {m: {"cpu": 0.0, "mem": 0.0} for m in nodes}
-    limits = {
-        m: {
-            "cpu": headroom_ratio * float(cap["cpu"]),
-            "mem": headroom_ratio * float(cap["mem"]),
-        }
-        for m, cap in nodes.items()
-    }
     placement: Dict[str, str] = {}
-
     for c, need in containers.items():
         c_cpu = float(need["cpu"])
         c_mem = float(need["mem"])
@@ -119,16 +202,48 @@ def best_fit_place(
                     best_node = m
 
         if best_node is None:
-            return PlacementResult(
-                placement=None,
-                status="Infeasible",
-                objective=None,
-                solve_time_sec=time.perf_counter() - t0,
-            )
+            return None
 
         load[best_node]["cpu"] += c_cpu
         load[best_node]["mem"] += c_mem
         placement[c] = best_node
+    return placement
+
+
+def best_fit_place(
+    containers: Mapping[str, Mapping[str, Any]],
+    nodes: Mapping[str, Mapping[str, float]],
+    headroom_ratio: float = 0.80,
+    current: Optional[Mapping[str, str]] = None,
+) -> PlacementResult:
+    """Fair incremental Best Fit: keeps current placement and fixes only overloaded nodes.
+
+    Remaining headroom is scored by normalized residual capacity:
+        (rem_cpu / limit_cpu) + (rem_mem / limit_mem)
+    so CPU and memory contribute equally regardless of units (cores vs MiB).
+    """
+    t0 = time.perf_counter()
+    limits = {
+        m: {
+            "cpu": headroom_ratio * float(cap["cpu"]),
+            "mem": headroom_ratio * float(cap["mem"]),
+        }
+        for m, cap in nodes.items()
+    }
+
+    placement: Optional[Dict[str, str]] = None
+    if current:
+        placement = _incremental_repair(containers, nodes, limits, current, choose_node="best_fit")
+    if placement is None:
+        placement = _best_fit_scratch(containers, nodes, limits)
+
+    if placement is None:
+        return PlacementResult(
+            placement=None,
+            status="Infeasible",
+            objective=None,
+            solve_time_sec=time.perf_counter() - t0,
+        )
 
     return PlacementResult(
         placement=placement,
@@ -483,7 +598,9 @@ class FirstFitPlacer(Placer):
         current: Optional[Mapping[str, str]] = None,
         locked_containers: Optional[Iterable[str]] = None,
     ) -> PlacementResult:
-        return first_fit_place(containers, nodes, headroom_ratio=self.headroom_ratio)
+        return first_fit_place(
+            containers, nodes, headroom_ratio=self.headroom_ratio, current=current
+        )
 
 
 class BestFitPlacer(Placer):
@@ -501,7 +618,9 @@ class BestFitPlacer(Placer):
         current: Optional[Mapping[str, str]] = None,
         locked_containers: Optional[Iterable[str]] = None,
     ) -> PlacementResult:
-        return best_fit_place(containers, nodes, headroom_ratio=self.headroom_ratio)
+        return best_fit_place(
+            containers, nodes, headroom_ratio=self.headroom_ratio, current=current
+        )
 
 
 class ILPPlacer(Placer):
