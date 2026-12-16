@@ -176,10 +176,11 @@ def run_k8s_experiment(
     out_dir: str | Path = "results/k8s",
     plots_dir: str | Path = "results/plots",
     cleanup_after: bool = True,
+    config_path: str | Path | None = None,
 ) -> Dict[str, Any]:
     """Run all requested placement methods across multiple seeds on the live kind cluster."""
     t_start = time.perf_counter()
-    cfg = copy.deepcopy(load_config())
+    cfg = copy.deepcopy(load_config(config_path))
     cfg["interference"]["source"] = interference_source
     cfg["interference"]["matrix_path"] = "data/measured_interference.json"
     cfg["ilp"]["time_limit_seconds"] = 3
@@ -372,12 +373,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out-dir", type=str, default="results/k8s")
     parser.add_argument("--plots-dir", type=str, default="results/plots")
     parser.add_argument("--keep-workloads", action="store_true")
+    parser.add_argument("--methods", type=str, nargs="+", default=list(ALL_METHODS), choices=list(ALL_METHODS))
+    parser.add_argument("--config", type=str, default=None)
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     run_k8s_experiment(
+        methods=args.methods,
         seeds=args.seeds,
         num_containers=args.containers,
         num_steps=args.steps,
@@ -387,6 +391,7 @@ def main() -> None:
         out_dir=args.out_dir,
         plots_dir=args.plots_dir,
         cleanup_after=not args.keep_workloads,
+        config_path=args.config,
     )
 
 

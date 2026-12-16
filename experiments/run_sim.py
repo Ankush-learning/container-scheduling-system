@@ -239,6 +239,7 @@ def run_experiments(
     scalability_scales: Sequence[int] = (10, 15, 20, 25, 35, 50),
     scalability_seeds: int = 5,
     scalability_time_limit: int = 10,
+    methods: Sequence[str] = ALL_METHODS,
 ) -> Dict[str, Any]:
     """Execute the full multi-seed simulated experiment suite and save all outputs."""
     t_start = time.perf_counter()
@@ -255,10 +256,11 @@ def run_experiments(
     n_workers = workers if workers is not None else min(12, os.cpu_count() or 1)
     n_workers = max(1, int(n_workers))
 
+    selected_methods = tuple(methods) if methods else ALL_METHODS
     jobs: List[Tuple[int, int, str, int, Dict[str, Any], str | None]] = []
     for scale in scales:
         for seed in seeds:
-            for method in ALL_METHODS:
+            for method in selected_methods:
                 trace_csv: str | None = None
                 if seed == seeds[0] and scale == scales[0]:
                     trace_csv = str(out_path / f"trace_scale{scale}_seed{seed}_{method}.csv")
@@ -397,6 +399,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=str, default=None)
     parser.add_argument("--skip-scalability", action="store_true")
     parser.add_argument("--scalability-time-limit", type=int, default=10)
+    parser.add_argument("--methods", type=str, nargs="+", default=list(ALL_METHODS), choices=list(ALL_METHODS))
     return parser.parse_args()
 
 
@@ -414,6 +417,7 @@ def main() -> None:
         config_path=args.config,
         run_scalability_probe=not args.skip_scalability,
         scalability_time_limit=args.scalability_time_limit,
+        methods=args.methods,
     )
     print(f"\nCompleted in {out['metadata']['total_wall_time_sec']:.2f}s "
           f"(seeds={args.seed_start}..{args.seed_start + args.seeds - 1}, steps={args.steps})")

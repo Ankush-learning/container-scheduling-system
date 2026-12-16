@@ -18,3 +18,8 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+
+# Frontend & ephemeral UI experiment runs
+node_modules/
+frontend/dist/
+results/ui_experiments/

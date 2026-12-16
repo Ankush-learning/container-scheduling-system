@@ -146,3 +146,27 @@ def test_controller_reads_metrics_and_patches_node_selector_on_change():
     assert m2.migration_count == 1
     assert state["placement"]["c0"] != state["placement"]["c1"]
     assert apps_api.patch_namespaced_deployment.called
+
+
+def test_controller_checks_rollout_readiness_before_updating_placement():
+    cfg = load_config()
+    schedule = [
+        {"c0": {"cpu": 0.4, "mem": 256.0}, "c1": {"cpu": 0.4, "mem": 256.0}},
+        {"c0": {"cpu": 2.0, "mem": 256.0}, "c1": {"cpu": 2.0, "mem": 512.0}},
+    ]
+    adapter, state, _ = _make_mock_adapter(schedule)
+    # Simulate c0 failing to roll out onto the new node in time
+    adapter.wait_for_placement_ready = MagicMock(return_value=False)
+    adapter.get_current_placement = MagicMock(
+        return_value={"c0": "kind-worker", "c1": "kind-worker"}
+    )
+
+    ctrl = PlacementController(adapter=adapter, placer=make_placer("ilp_full", cfg), config=cfg)
+    ctrl.step(step_idx=0, wait_for_rollout=False)
+
+    state["step"] = 1
+    m1, mig1 = ctrl.step(step_idx=1, wait_for_rollout=True)
+    assert len(mig1) == 1
+    assert "RolloutTimeout" in m1.status
+    # Internal placement must reflect observed cluster state, not unready target
+    assert ctrl.current_placement == {"c0": "kind-worker", "c1": "kind-worker"}

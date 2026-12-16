@@ -148,7 +148,10 @@ class K8sAdapter:
         else:
             from kubernetes import client, config as k8s_config
 
-            k8s_config.load_kube_config()
+            try:
+                k8s_config.load_kube_config()
+            except Exception:
+                k8s_config.load_incluster_config()
             self.core_api = client.CoreV1Api()
             self.apps_api = client.AppsV1Api()
             self.custom_api = client.CustomObjectsApi()

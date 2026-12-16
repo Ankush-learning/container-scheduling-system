@@ -117,14 +117,30 @@ class PlacementController:
                     target_placement=target,
                     current_placement=self.current_placement,
                 )
+                rollout_ok = True
                 if migrated and wait_for_rollout:
-                    self.adapter.wait_for_placement_ready(target, timeout_sec=rollout_timeout_sec)
+                    rollout_ok = self.adapter.wait_for_placement_ready(
+                        target, timeout_sec=rollout_timeout_sec
+                    )
 
-                for cid in migrated:
-                    self.last_migrated_step[cid] = step_idx
-
-                self.current_placement = dict(target)
-                self.last_opt_demands = copy.deepcopy(dict(demands))
+                if rollout_ok:
+                    for cid in migrated:
+                        self.last_migrated_step[cid] = step_idx
+                    self.current_placement = dict(target)
+                    self.last_opt_demands = copy.deepcopy(dict(demands))
+                else:
+                    logger.warning(
+                        "Rollout readiness timed out at step %d; refreshing observed cluster placement.",
+                        step_idx,
+                    )
+                    observed = self.adapter.get_current_placement()
+                    updated = dict(self.current_placement) if self.current_placement else {}
+                    updated.update({k: v for k, v in observed.items() if k in demands})
+                    for cid, new_node in updated.items():
+                        if old_placement is not None and old_placement.get(cid) != new_node:
+                            self.last_migrated_step[cid] = step_idx
+                    self.current_placement = updated if updated else dict(target)
+                    status = f"{status} (RolloutTimeout)"
             elif self.current_placement is None:
                 raise RuntimeError(
                     f"Initial cluster placement failed for {self.placer.name} (status={status})."

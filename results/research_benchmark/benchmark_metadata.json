@@ -1,0 +1,40 @@
+{
+  "scales": [
+    10,
+    25,
+    50
+  ],
+  "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+  ],
+  "li_training_seeds": [
+    100,
+    101,
+    102
+  ],
+  "num_steps": 100,
+  "time_limit_seconds": 2,
+  "interference_source": "proxy",
+  "common_objective": "J = 10*N + 2*I + 5*M",
+  "workers_used": 12,
+  "total_wall_time_sec": 417.75
+}
